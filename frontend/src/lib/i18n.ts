@@ -88,6 +88,7 @@ const ru = {
   "dashboard.widgets.chartType.bar": "Столбчатая",
   "dashboard.widgets.chartType.line": "Линейная",
   "dashboard.widgets.chartType.list": "Список",
+  "dashboard.widgets.chartType.value": "Значение",
   "dashboard.widgets.titleLabel": "Название",
   "dashboard.widgets.titlePlaceholder": "Название виджета",
   "dashboard.widgets.dimensionLabel": "Группировать по",
@@ -101,6 +102,17 @@ const ru = {
   "dashboard.widgets.metricLabel": "Метрика",
   "dashboard.widgets.metric.sum": "Сумма",
   "dashboard.widgets.metric.count": "Количество транзакций",
+  "dashboard.widgets.metric.percent": "Процент",
+  "dashboard.widgets.valueSumModeLabel": "Способ расчёта суммы",
+  "dashboard.widgets.valueSumMode.filtered": "По выбранному типу операций",
+  "dashboard.widgets.valueSumMode.net": "Доходы минус расходы",
+  "dashboard.widgets.percentModeLabel": "Способ расчёта числителя",
+  "dashboard.widgets.percentMode.filtered": "По типу транзакций",
+  "dashboard.widgets.percentMode.net": "Доходы минус расходы",
+  "dashboard.widgets.percentNumeratorTypeLabel": "Тип транзакций числителя",
+  "dashboard.widgets.percentNumeratorMetricLabel": "Метрика числителя",
+  "dashboard.widgets.percentDenominatorMetricLabel": "Метрика знаменателя (та же единица)",
+  "dashboard.widgets.percentDenominatorTypeLabel": "Тип транзакций знаменателя",
   "dashboard.widgets.transactionTypeLabel": "Тип транзакций",
   "dashboard.widgets.allTransactionTypesOption": "Все типы",
   "dashboard.widgets.granularityLabel": "Период группировки",
@@ -682,6 +694,7 @@ const en: Record<keyof typeof ru, string> = {
   "dashboard.widgets.chartType.bar": "Bar",
   "dashboard.widgets.chartType.line": "Line",
   "dashboard.widgets.chartType.list": "List",
+  "dashboard.widgets.chartType.value": "Value",
   "dashboard.widgets.titleLabel": "Title",
   "dashboard.widgets.titlePlaceholder": "Widget title",
   "dashboard.widgets.dimensionLabel": "Group by",
@@ -695,6 +708,17 @@ const en: Record<keyof typeof ru, string> = {
   "dashboard.widgets.metricLabel": "Metric",
   "dashboard.widgets.metric.sum": "Amount",
   "dashboard.widgets.metric.count": "Transaction count",
+  "dashboard.widgets.metric.percent": "Percent",
+  "dashboard.widgets.valueSumModeLabel": "Sum calculation",
+  "dashboard.widgets.valueSumMode.filtered": "Selected transaction type",
+  "dashboard.widgets.valueSumMode.net": "Income minus expenses",
+  "dashboard.widgets.percentModeLabel": "Numerator calculation",
+  "dashboard.widgets.percentMode.filtered": "Filtered transaction type",
+  "dashboard.widgets.percentMode.net": "Income minus expenses",
+  "dashboard.widgets.percentNumeratorTypeLabel": "Numerator transaction type",
+  "dashboard.widgets.percentNumeratorMetricLabel": "Numerator metric",
+  "dashboard.widgets.percentDenominatorMetricLabel": "Denominator metric (same unit)",
+  "dashboard.widgets.percentDenominatorTypeLabel": "Denominator transaction type",
   "dashboard.widgets.transactionTypeLabel": "Transaction type",
   "dashboard.widgets.allTransactionTypesOption": "All types",
   "dashboard.widgets.granularityLabel": "Bucket by",
@@ -1253,7 +1277,7 @@ export function t(key: TranslationKey, params?: Record<string, string | number>)
  * this hook for text, so that alone is enough to pick up a fresh currency on
  * their next render even without reading `currency` from the return value. */
 export function useTranslation() {
-  const language = useSyncExternalStore(subscribe, () => currentLanguage);
-  const currency = useSyncExternalStore(subscribe, () => currentCurrency);
+  const language = useSyncExternalStore(subscribe, () => currentLanguage, () => currentLanguage);
+  const currency = useSyncExternalStore(subscribe, () => currentCurrency, () => currentCurrency);
   return { t, language, setLanguage, currency, setCurrency };
 }

@@ -197,9 +197,11 @@ export interface DashboardSummary {
   spending_by_category: CategoryBreakdownItem[];
 }
 
-export type WidgetType = "pie" | "bar" | "line" | "list";
+export type WidgetType = "pie" | "bar" | "line" | "list" | "value";
 export type WidgetDimension = "category" | "subcategory" | "account" | "tag" | "type" | "item" | "total";
-export type WidgetMetric = "sum" | "count";
+export type WidgetMetric = "sum" | "count" | "percent";
+export type PercentMode = "filtered" | "net";
+export type ValueSumMode = "filtered" | "net";
 export type WidgetGranularity = "day" | "week" | "month";
 // List-widget row ordering — "none" shows the DataSource's own order, the
 // backend never applies a hidden sort.
@@ -211,7 +213,11 @@ export interface DataSpecManifestEntry {
   metrics: string[];
   filters: string[];
   required_parameters: string[];
-  dimension_kinds: Record<string, "categorical" | "time_series">;
+  dimension_kinds: Record<string, "categorical" | "time_series" | "scalar">;
+  metrics_by_dimension?: Record<string, string[]>;
+  configuration_parameters?: string[];
+  result_kinds_by_dimension?: Record<string, Array<"categorical" | "time_series" | "scalar">>;
+  metric_result_kinds?: Record<string, Array<"categorical" | "time_series" | "scalar">>;
   required_by_dimension: Record<string, string[]>;
   forbidden_by_dimension: Record<string, string[]>;
   // Optional at runtime: the current backend always sends it, but a manifest
@@ -232,9 +238,11 @@ export interface DataSourceManifestEntry {
 // second hand-kept list here that could drift out of sync.
 export interface WidgetTypeManifestEntry {
   type: WidgetType;
-  dataset_kind: "categorical" | "time_series";
+  dataset_kind: "categorical" | "time_series" | "scalar";
+  dataset_kinds?: Array<"categorical" | "time_series" | "scalar">;
   allowed_dimensions: string[];
   allowed_metrics: string[];
+  allowed_metrics_by_dimension?: Record<string, string[]>;
   needs_granularity: boolean;
   compatible_data_specs: string[];
 }
@@ -255,6 +263,12 @@ export interface DiagramPoint {
   series_key: string | null;
 }
 
+export interface WidgetData {
+  kind?: "categorical" | "time_series" | "scalar";
+  value?: string | null;
+  points: DiagramPoint[];
+}
+
 export interface DashboardWidget {
   id: string;
   data_source: string;
@@ -266,7 +280,12 @@ export interface DashboardWidget {
   transaction_type: TransactionType | null;
   granularity: WidgetGranularity | null;
   account_id: number | null;
-  data: { points: DiagramPoint[] };
+  value_sum_mode?: ValueSumMode | null;
+  percent_mode?: PercentMode | null;
+  percent_metric?: "sum" | "count" | null;
+  denominator_metric?: "sum" | "count" | null;
+  denominator_transaction_type?: TransactionType | null;
+  data: WidgetData;
 }
 
 export interface DashboardWidgetConfig {
@@ -279,6 +298,11 @@ export interface DashboardWidgetConfig {
     metric: WidgetMetric;
     filters: { transaction_type: TransactionType | null; account_id: number | null };
     granularity: WidgetGranularity | null;
+    value_sum_mode?: ValueSumMode | null;
+    percent_mode?: PercentMode | null;
+    percent_metric?: "sum" | "count" | null;
+    denominator_metric?: "sum" | "count" | null;
+    denominator_transaction_type?: TransactionType | null;
   };
   visualization: { type: WidgetType; options: Record<string, string | number | boolean | null> };
 }
@@ -290,7 +314,7 @@ export interface DashboardConfig {
 
 export interface DashboardWidgetData {
   id: string;
-  data: { points: DiagramPoint[] };
+  data: WidgetData;
 }
 
 export interface DashboardWidgetsResponse {
@@ -308,6 +332,11 @@ export interface DashboardWidgetInput {
   transaction_type: TransactionType | null;
   granularity: WidgetGranularity | null;
   account_id: number | null;
+  value_sum_mode?: ValueSumMode | null;
+  percent_mode?: PercentMode | null;
+  percent_metric?: "sum" | "count" | null;
+  denominator_metric?: "sum" | "count" | null;
+  denominator_transaction_type?: TransactionType | null;
   // List-widget only; null/omitted for the chart types, whose options stay
   // the empty object they've always saved.
   sort?: WidgetSort | null;

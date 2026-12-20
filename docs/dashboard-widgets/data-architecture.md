@@ -33,9 +33,17 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
 
 - измерения `category`, `subcategory`, `account`, `tag`, `type`,
   `item`, `total`;
-- метрики `sum` и `count`;
+- метрики `sum` и `count` для группировок; для измерения `total` без
+  гранулярности также доступны scalar-метрики `sum`, `count` и `percent`
+  (`percent` для иных измерений не предлагается и отклоняется валидацией);
 - фильтры `transaction_type`, `account_id`, `start_date`, `end_date`, `granularity`;
 - гранулярность `day`, `week`, `month` для временного измерения `total`.
+
+`total` поддерживает два результата: временной ряд с гранулярностью для Line
+и одно scalar-значение без гранулярности для Value. DataSpec manifest задаёт
+`metrics_by_dimension`; manifest диаграммы дополнительно сообщает
+`allowed_metrics_by_dimension`. Эти списки ограничивают форму и отражают
+допустимые backend-конфигурации.
 
 Спецификация сохраняет текущие финансовые правила: split-транзакции проходят
 через `category_rollup`, `category` выполняет rollup в верхнюю категорию,
@@ -75,6 +83,8 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
 `element_id=None` используется для вычисленных элементов вроде `Other` и для
 временных итогов, которые не являются одной сохранённой сущностью. Dataset не
 ссылается на `Transaction`, `Category` или другую ORM-модель.
+Для `kind="scalar"` Dataset содержит не более одного элемента; Value при
+отсутствии транзакций возвращает агрегат `0`.
 
 ### Diagram
 
@@ -85,6 +95,8 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
 - `BarDiagram` сортирует точки по убыванию значения;
 - `LineDiagram` принимает временной Dataset с одним рядом и сортирует его по
   bucket;
+- `ValueDiagram` принимает Dataset вида `scalar` и отдаёт поле `value` без
+  точек; форматирование и семантический цвет остаются ответственностью UI;
 - `ListDiagram` строит вертикальный список строк: сортировка и лимит
   задаются опциями `visualization.options` (`sort`:
   `none`/`value_asc`/`value_desc`, `limit`, по умолчанию 5) и валидируются
@@ -106,8 +118,8 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
 для получения источника используется `get_data_source()`, а для добавления
 новой спецификации — `register_data_spec()`.
 
-Совместимость вычисляется по типу Dataset: Pie и Bar работают с
-`categorical`, Line — с `time_series`. Дополнительно Pie и Bar исключают
+Совместимость вычисляется по типу Dataset: Pie, Bar и List работают с
+`categorical`, Line — с `time_series`, Value — с `scalar`. Дополнительно Pie и Bar исключают
 измерение `item` (сырые строки транзакций не являются осмысленной группой для
 этих диаграмм), а List оставляет его доступным. Поэтому Backend может отдать
 в manifest совместимые измерения, метрики и DataSpec без SQL-логики в
@@ -169,6 +181,10 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
 - `data_source` и `data_spec` определяют источник и спецификацию данных;
 - параметры запроса находятся внутри `query`, фильтры — внутри `query.filters`;
 - параметры отображения находятся внутри `visualization`;
+- Value сохраняет `query.dimension="total"`, `query.granularity=null` и
+  режим signed/net-суммы (`value_sum_mode`) либо настройки процента в `query`
+  (`percent_mode`, `percent_metric`, `denominator_metric`,
+  `denominator_transaction_type`); отдельный селектор группировки скрыт формой;
 - backend запрещает неизвестные поля через Pydantic `extra="forbid"`;
 - новые поля конфигурации добавляются через версию схемы и явные модели, а не
   через произвольный JSON.
@@ -208,7 +224,8 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
           ],
           "metrics": [
             "sum",
-            "count"
+            "count",
+            "percent"
           ],
           "filters": [
             "transaction_type",
@@ -226,11 +243,18 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
             "item": "categorical",
             "total": "time_series"
           },
-          "required_by_dimension": {
-            "total": [
-              "granularity"
-            ]
+          "metrics_by_dimension": {
+            "category": ["sum", "count"],
+            "subcategory": ["sum", "count"],
+            "account": ["sum", "count"],
+            "tag": ["sum", "count"],
+            "type": ["sum", "count"],
+            "item": ["sum"],
+            "total": ["sum", "count", "percent"]
           },
+          "result_kinds_by_dimension": {"total": ["time_series", "scalar"]},
+          "metric_result_kinds": {"percent": ["scalar"]},
+          "required_by_dimension": {},
           "forbidden_by_dimension": {
             "type": [
               "transaction_type",
@@ -261,7 +285,8 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
             "pie",
             "bar",
             "line",
-            "list"
+            "list",
+            "value"
           ]
         }
       ]
@@ -340,13 +365,22 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
       "compatible_data_specs": [
         "transactions:analytics"
       ]
+    },
+    {
+      "type": "value",
+      "dataset_kind": "scalar",
+      "allowed_dimensions": ["total"],
+      "allowed_metrics": ["sum", "count", "percent"],
+      "allowed_metrics_by_dimension": {"total": ["sum", "count", "percent"]},
+      "needs_granularity": false,
+      "compatible_data_specs": ["transactions:analytics"]
     }
   ]
 }
 ```
 
-В `diagrams` Backend также сообщает поддерживаемые измерения, метрики,
-необходимость гранулярности и ключи совместимых DataSpec. Frontend использует
+В `diagrams` Backend также сообщает поддерживаемые измерения, метрики в разрезе
+измерения, необходимость гранулярности и ключи совместимых DataSpec. Frontend использует
 этот manifest для списка источников, chart types и полей формы. В
 `frontend/src/components/dashboard/AddWidgetModal.tsx` источник выбирается из
 `data_sources`; при изменении источника выбор диаграммы и зависимые поля
@@ -387,6 +421,8 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
     {
       "id": "stable-widget-id",
       "data": {
+        "kind": "categorical",
+        "value": null,
         "points": [
           {
             "label": "Продукты",
@@ -426,7 +462,8 @@ DATA_SOURCE_REGISTRY = {"transactions": TransactionDataSource()}
    параметры, не изменяя сохранённый JSON.
 5. DataSpec выполняет SQL-запросы и возвращает Dataset.
 6. Diagram преобразует Dataset в `DiagramData`.
-7. API сериализует точки, включая ключ, идентификатор, цвет, иконку и bucket.
+7. API сериализует точки, включая ключ, идентификатор, цвет, иконку и bucket;
+   scalar-ответ отдаёт `kind="scalar"` и `value` при пустом `points`.
 
 SQL-логика находится в `TransactionAnalyticsDataSpec` и
 `TransactionDataSource`, а не в route или Diagram. Общий
@@ -445,6 +482,22 @@ newest-first, иконка/цвет от категории), а `total` исп�
 сохраняет правила подсчёта транзакций конкретного измерения (для
 `item` метрика `count` запрещена). Split-транзакции
 и фильтрация до агрегации тем самым сохраняют текущую финансовую семантику.
+
+Scalar Value применяет границы выбранного месяца и фильтры типа/счёта до
+агрегации. В scalar-метрике `sum` расходы имеют отрицательный знак, доходы и
+переводы — положительный; `count` всегда неотрицателен. Обе метрики при пустом
+результате равны нулю. Для Value-суммы `value_sum_mode="net"` отдельно
+агрегирует доходы и расходы, возвращает `income - expense`, исключает переводы
+и не использует type-фильтр; обычная сумма использует выбранный type-фильтр
+или все типы. Для `percent`
+числитель делится на знаменатель и умножается на 100; оба операнда обязаны
+использовать одинаковую метрику (`sum`/`sum` либо `count`/`count`). Режим
+`filtered` агрегирует числитель по выбранному типу, `net` считает доходы минус
+расходы и доступен только для суммы; знаменатель в обоих режимах имеет свой
+необязательный фильтр типа. Нулевой знаменатель даёт `0%`. Общие фильтры
+месяца и счёта применяются к обоим операндам. Frontend форматирует сумму через
+`formatCurrency`, а Value окрашивает по фактическому знаку через
+`getValueColor`: success, danger или muted.
 
 Для raw-измерения `item` SQL также выбирает signed amount непосредственно в
 строке транзакции. Порядок `sort: none` остаётся `date DESC, id DESC`; когда
@@ -509,11 +562,15 @@ manifest и тесты сортировки, агрегации и обрабо�
 
 `backend/tests/test_dashboard_widget_architecture.py` проверяет регистрацию
 источника и спецификации, валидацию конфигурации, общий Dataset, отсутствие
-ORM-зависимости Diagram, правила Pie/Bar/Line/List, GET/PUT-разделение конфигурации
-и данных, порядок, атомарность невалидного сохранения, ссылки и manifest.
+ORM-зависимости Diagram, правила Pie/Bar/Line/List/Value, GET/PUT-разделение
+конфигурации и данных, порядок, атомарность невалидного сохранения, ссылки,
+scalar API-ответ и manifest.
 `backend/tests/test_dashboard_widget_queries.py` проверяет SQL-агрегации и
 фильтрацию до агрегации, включая split-транзакции, rollup, временные bucket'ы
-и `count`. `frontend/src/api/dashboardWidgets.test.ts` проверяет полный PUT,
+`count`, Value SUM/COUNT, account/month-фильтры, пустые результаты и percent.
+`frontend/src/api/dashboardWidgets.test.ts` проверяет manifest-capabilities и полный PUT,
 а `frontend/src/lib/dashboardConfig.test.ts` — clone, upsert, удаление и
-порядок локального draft. List-виджет покрыт тестами из
+порядок локального draft и нормализацию Value-конфигурации. Рендер и форма Value
+покрыты `frontend/src/components/dashboard/DashboardWidgetCard.test.tsx` и
+`AddWidgetModal.test.tsx`. List-виджет покрыт тестами из
 `docs/dashboard-widgets/list-widget.md`.

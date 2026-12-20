@@ -13,7 +13,7 @@ import {useDashboardSummary} from "@/hooks/useDashboard";
 import {usePageParams} from "@/hooks/usePageParams";
 import {useTransactionYears} from "@/hooks/useTransactions";
 import {useDashboardWidgets, useSaveDashboardWidgets} from "@/hooks/useDashboardWidgets";
-import {buildVisualizationOptions} from "@/lib/dashboardConfig";
+import {buildVisualizationOptions, createDashboardWidgetId} from "@/lib/dashboardConfig";
 import {formatCurrency, formatSignedCurrency} from "@/lib/format";
 import {useTranslation} from "@/lib/i18n";
 import {monthParam, yearParam} from "@/lib/pageParams";
@@ -78,9 +78,10 @@ export function DashboardPage() {
 
     function handleWidgetSubmit(input: DashboardWidgetInput) {
         setSaveError(false);
+        const widgetId = editingWidget?.id ?? createDashboardWidgetId();
         updateDraft((current) => {
             const widget: DashboardWidgetConfig = {
-                id: editingWidget?.id ?? crypto.randomUUID(),
+                id: widgetId,
                 title: input.title,
                 data_source: input.data_source,
                 data_spec: input.data_spec,
@@ -89,6 +90,11 @@ export function DashboardPage() {
                     metric: input.metric,
                     filters: {transaction_type: input.transaction_type, account_id: input.account_id},
                     granularity: input.granularity,
+                    value_sum_mode: input.value_sum_mode,
+                    percent_mode: input.percent_mode,
+                    percent_metric: input.percent_metric,
+                    denominator_metric: input.denominator_metric,
+                    denominator_transaction_type: input.denominator_transaction_type,
                 },
                 visualization: {type: input.type, options: buildVisualizationOptions(input)},
             };
@@ -125,6 +131,11 @@ export function DashboardPage() {
             transaction_type: widget.query.filters.transaction_type,
             granularity: widget.query.granularity,
             account_id: widget.query.filters.account_id,
+            value_sum_mode: widget.query.value_sum_mode,
+            percent_mode: widget.query.percent_mode,
+            percent_metric: widget.query.percent_metric,
+            denominator_metric: widget.query.denominator_metric,
+            denominator_transaction_type: widget.query.denominator_transaction_type,
             data: dataById.get(widget.id) ?? {points: []},
         } satisfies DashboardWidget));
     }, [draftConfig, widgetState.data]);

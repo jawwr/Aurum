@@ -1,6 +1,6 @@
 from datetime import date as date_
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -20,7 +20,9 @@ class DiagramPointRead(BaseModel):
 
 
 class DiagramDataRead(BaseModel):
-    points: list[DiagramPointRead]
+    kind: Literal["categorical", "time_series", "scalar"] = "categorical"
+    points: list[DiagramPointRead] = Field(default_factory=list)
+    value: Decimal | None = None
 
 
 class DataSpecManifestEntry(BaseModel):
@@ -28,8 +30,12 @@ class DataSpecManifestEntry(BaseModel):
     dimensions: list[str]
     metrics: list[str]
     filters: list[str]
+    configuration_parameters: list[str] = Field(default_factory=list)
     required_parameters: list[str]
     dimension_kinds: dict[str, DatasetKind]
+    metrics_by_dimension: dict[str, list[str]] = Field(default_factory=dict)
+    result_kinds_by_dimension: dict[str, list[DatasetKind]] = Field(default_factory=dict)
+    metric_result_kinds: dict[str, list[DatasetKind]] = Field(default_factory=dict)
     required_by_dimension: dict[str, list[str]]
     forbidden_by_dimension: dict[str, list[str]]
     forbidden_metrics_by_dimension: dict[str, list[str]]
@@ -45,8 +51,10 @@ class DataSourceManifestEntry(BaseModel):
 class WidgetTypeManifestEntry(BaseModel):
     type: WidgetType
     dataset_kind: DatasetKind
+    dataset_kinds: list[DatasetKind] = Field(default_factory=list)
     allowed_dimensions: list[str]
     allowed_metrics: list[str]
+    allowed_metrics_by_dimension: dict[str, list[str]] = Field(default_factory=dict)
     needs_granularity: bool
     compatible_data_specs: list[str]
 
@@ -70,6 +78,11 @@ class WidgetQuery(BaseModel):
     metric: WidgetMetric
     filters: WidgetQueryFilters = Field(default_factory=WidgetQueryFilters)
     granularity: WidgetGranularity | None = None
+    value_sum_mode: Literal["filtered", "net"] | None = None
+    percent_mode: Literal["filtered", "net"] | None = None
+    percent_metric: Literal["sum", "count"] | None = None
+    denominator_metric: Literal["sum", "count"] | None = None
+    denominator_transaction_type: TransactionType | None = None
 
     @field_validator("dimension", mode="before")
     @classmethod
@@ -80,6 +93,44 @@ class WidgetQuery(BaseModel):
         if value == "transaction":
             return "item"
         return value
+
+    @model_validator(mode="after")
+    def validate_percent_parameters(self):
+        percent_fields = (
+            self.value_sum_mode,
+            self.percent_mode,
+            self.percent_metric,
+            self.denominator_metric,
+            self.denominator_transaction_type,
+        )
+        if self.metric == WidgetMetric.PERCENT:
+            if self.value_sum_mode is not None:
+                raise ValueError("value_sum_mode is only supported for the sum metric")
+            if self.dimension != WidgetDimension.TOTAL or self.granularity is not None:
+                raise ValueError("percent requires dimension 'total' without granularity")
+            if self.percent_mode is None or self.percent_metric is None or self.denominator_metric is None:
+                raise ValueError("percent requires percent_mode, percent_metric, and denominator_metric")
+            if self.percent_metric != self.denominator_metric:
+                raise ValueError("percent metrics must use the same unit")
+            if self.percent_mode == "net" and (self.percent_metric != "sum" or self.filters.transaction_type is not None):
+                raise ValueError("net percent requires sum and does not support a numerator transaction_type filter")
+            if self.denominator_transaction_type not in (None, TransactionType.INCOME, TransactionType.EXPENSE, TransactionType.TRANSFER):
+                raise ValueError("denominator_transaction_type is not supported")
+        elif self.metric == WidgetMetric.SUM:
+            if self.value_sum_mode is not None and self.dimension != WidgetDimension.TOTAL:
+                raise ValueError("value_sum_mode is only supported for the total dimension")
+            if self.value_sum_mode is not None and self.granularity is not None:
+                raise ValueError("value_sum_mode is only supported for scalar sums")
+            if self.value_sum_mode == "net" and self.filters.transaction_type is not None:
+                raise ValueError("net sum does not support a transaction_type filter")
+            if any(value is not None for value in percent_fields[1:]):
+                raise ValueError("percent parameters are only supported for the percent metric")
+        else:
+            if self.value_sum_mode is not None:
+                raise ValueError("value_sum_mode is only supported for the sum metric")
+            if any(value is not None for value in percent_fields[1:]):
+                raise ValueError("percent parameters are only supported for the percent metric")
+        return self
 
 
 class WidgetVisualization(BaseModel):

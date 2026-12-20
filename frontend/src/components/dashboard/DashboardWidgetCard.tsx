@@ -2,7 +2,7 @@ import { Bar, BarChart, Cell, Legend, Line, LineChart, Pie, PieChart, Responsive
 import { Pencil, Trash2 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { WidgetListBody } from "@/components/dashboard/WidgetListBody";
-import { formatCurrency, getIntlLocale } from "@/lib/format";
+import { formatCurrency, getIntlLocale, getValueColor } from "@/lib/format";
 import { useTranslation } from "@/lib/i18n";
 import type { DashboardWidget, WidgetGranularity, WidgetMetric } from "@/types";
 
@@ -25,8 +25,15 @@ function pointColor(color: string | null, index: number): string {
   return color ?? FALLBACK_PALETTE[index % FALLBACK_PALETTE.length];
 }
 
+export function formatWidgetValue(value: number | string, metric: WidgetMetric): string {
+  const numeric = Number(value);
+  if (metric === "sum") return formatCurrency(numeric);
+  if (metric === "count") return String(Math.round(numeric));
+  return `${new Intl.NumberFormat(getIntlLocale(), { maximumFractionDigits: 2 }).format(numeric)}%`;
+}
+
 function formatValue(value: number, metric: WidgetMetric): string {
-  return metric === "sum" ? formatCurrency(value) : String(value);
+  return formatWidgetValue(value, metric);
 }
 
 /** A line widget's point label is the raw bucket date the backend returns
@@ -82,7 +89,7 @@ function seriesLegendFormatter(metric: WidgetMetric, t: ReturnType<typeof useTra
 
 export function DashboardWidgetCard({ widget, onEdit, onDelete }: DashboardWidgetCardProps) {
   const { t } = useTranslation();
-  const hasData = widget.data.points.length > 0;
+  const hasData = widget.type === "value" ? widget.data.value !== null && widget.data.value !== undefined : widget.data.points.length > 0;
   const chartData: ChartPoint[] = widget.data.points.map((point, index) => ({
     label: widget.type === "line" ? formatLineLabel(point.label, widget.granularity) : point.label,
     value: Number(point.value),
@@ -115,6 +122,12 @@ export function DashboardWidgetCard({ widget, onEdit, onDelete }: DashboardWidge
       <CardContent>
         {!hasData ? (
           <p className="py-10 text-center text-sm text-text-muted">{t("dashboard.widgets.noData")}</p>
+        ) : widget.type === "value" ? (
+          <div className="flex min-h-40 items-center justify-center px-4 py-8">
+            <p className="text-center text-4xl font-semibold tabular-nums tracking-tight sm:text-5xl" style={{ color: getValueColor(widget.data.value ?? "0") }}>
+              {formatWidgetValue(widget.data.value ?? "0", widget.metric)}
+            </p>
+          </div>
         ) : widget.type === "list" ? (
           // A list is not a chart: rows flow top-to-bottom in a table-like
           // body (see WidgetListBody) instead of the fixed-height Recharts

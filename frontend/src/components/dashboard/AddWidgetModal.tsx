@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { BarChart3, List as ListIcon, LineChart as LineChartIcon, PieChart as PieChartIcon, type LucideIcon } from "lucide-react";
+import { BarChart3, List as ListIcon, LineChart as LineChartIcon, PieChart as PieChartIcon, Sigma, type LucideIcon } from "lucide-react";
 import { Dialog } from "@/components/ui/Dialog";
 import { Button } from "@/components/ui/Button";
 import { Input, Label, Select } from "@/components/ui/Input";
@@ -7,11 +7,13 @@ import { useAccounts } from "@/hooks/useAccounts";
 import { useWidgetTypes } from "@/hooks/useDashboardWidgets";
 import { useTranslation, type TranslationKey } from "@/lib/i18n";
 import { filterAvailability, getWidgetCapabilities, withoutForbiddenMetrics } from "@/api/dashboardWidgets";
-import { DEFAULT_LIST_LIMIT, DEFAULT_LIST_SORT, readListOptions } from "@/lib/dashboardConfig";
+import { DEFAULT_LIST_LIMIT, DEFAULT_LIST_SORT, normalizeDashboardWidgetInput, readListOptions } from "@/lib/dashboardConfig";
 import type {
   DashboardWidgetConfig,
   DashboardWidgetInput,
   TransactionType,
+  PercentMode,
+  ValueSumMode,
   WidgetDimension,
   WidgetGranularity,
   WidgetMetric,
@@ -26,7 +28,7 @@ interface AddWidgetModalProps {
   onSubmit: (input: DashboardWidgetInput) => void;
 }
 
-const CHART_TYPE_ICONS: Record<WidgetType, LucideIcon> = { pie: PieChartIcon, bar: BarChart3, line: LineChartIcon, list: ListIcon };
+const CHART_TYPE_ICONS: Record<WidgetType, LucideIcon> = { pie: PieChartIcon, bar: BarChart3, line: LineChartIcon, list: ListIcon, value: Sigma };
 
 const EMPTY_FORM = {
   chartType: null as WidgetType | null,
@@ -36,6 +38,11 @@ const EMPTY_FORM = {
   transactionType: "" as TransactionType | "",
   granularity: "" as WidgetGranularity | "",
   accountId: "",
+  valueSumMode: "filtered" as ValueSumMode,
+  percentMode: "filtered" as PercentMode,
+  percentMetric: "sum" as "sum" | "count",
+  denominatorMetric: "sum" as "sum" | "count",
+  denominatorTransactionType: "income" as TransactionType | "",
   // List-only settings — mirror the backend ListDiagram defaults.
   sort: DEFAULT_LIST_SORT as WidgetSort,
   limit: String(DEFAULT_LIST_LIMIT),
@@ -58,9 +65,14 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
   const [title, setTitle] = useState(EMPTY_FORM.title);
   const [dimension, setDimension] = useState(EMPTY_FORM.dimension);
   const [metric, setMetric] = useState(EMPTY_FORM.metric);
-  const [transactionType, setTransactionType] = useState(EMPTY_FORM.transactionType);
+  const [transactionType, setTransactionType] = useState<TransactionType | "">(EMPTY_FORM.transactionType);
   const [granularity, setGranularity] = useState(EMPTY_FORM.granularity);
   const [accountId, setAccountId] = useState(EMPTY_FORM.accountId);
+  const [valueSumMode, setValueSumMode] = useState(EMPTY_FORM.valueSumMode);
+  const [percentMode, setPercentMode] = useState(EMPTY_FORM.percentMode);
+  const [percentMetric, setPercentMetric] = useState(EMPTY_FORM.percentMetric);
+  const [denominatorMetric, setDenominatorMetric] = useState(EMPTY_FORM.denominatorMetric);
+  const [denominatorTransactionType, setDenominatorTransactionType] = useState<TransactionType | "">(EMPTY_FORM.denominatorTransactionType);
   const [sort, setSort] = useState(EMPTY_FORM.sort);
   const [limit, setLimit] = useState(EMPTY_FORM.limit);
   const [error, setError] = useState<string | null>(null);
@@ -73,9 +85,16 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
       setTitle(widget.title);
        setDimension(widget.query.dimension);
        setMetric(widget.query.metric);
-       setTransactionType(widget.query.filters.transaction_type ?? "");
-       setGranularity(widget.query.granularity ?? "");
-       setAccountId(widget.query.filters.account_id ? String(widget.query.filters.account_id) : "");
+        const savedPercentMode = widget.query.percent_mode ?? EMPTY_FORM.percentMode;
+        const savedValueSumMode = widget.query.value_sum_mode ?? EMPTY_FORM.valueSumMode;
+        setTransactionType(savedPercentMode === "net" || savedValueSumMode === "net" ? "" : widget.query.filters.transaction_type ?? "");
+        setGranularity(widget.query.granularity ?? "");
+        setAccountId(widget.query.filters.account_id ? String(widget.query.filters.account_id) : "");
+        setPercentMode(savedPercentMode);
+        setValueSumMode(savedValueSumMode);
+        setPercentMetric(savedPercentMode === "net" ? "sum" : widget.query.percent_metric ?? EMPTY_FORM.percentMetric);
+        setDenominatorMetric(savedPercentMode === "net" ? "sum" : widget.query.denominator_metric ?? EMPTY_FORM.denominatorMetric);
+       setDenominatorTransactionType(widget.query.denominator_transaction_type ?? EMPTY_FORM.denominatorTransactionType);
        const listOptions = readListOptions(widget.visualization.options);
        setSort(listOptions.sort);
        setLimit(String(listOptions.limit));
@@ -88,6 +107,11 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
       setTransactionType(EMPTY_FORM.transactionType);
       setGranularity(EMPTY_FORM.granularity);
       setAccountId(EMPTY_FORM.accountId);
+      setValueSumMode(EMPTY_FORM.valueSumMode);
+      setPercentMode(EMPTY_FORM.percentMode);
+      setPercentMetric(EMPTY_FORM.percentMetric);
+      setDenominatorMetric(EMPTY_FORM.denominatorMetric);
+      setDenominatorTransactionType(EMPTY_FORM.denominatorTransactionType);
       setSort(EMPTY_FORM.sort);
       setLimit(EMPTY_FORM.limit);
     }
@@ -117,19 +141,23 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
   // an "all" choice sent as null, and "hidden" (forbidden or unsupported)
   // renders nothing.
   const transactionTypeMode = capabilities
-    ? filterAvailability(capabilities.spec, "transaction_type", dimension)
+    ? filterAvailability(capabilities.spec, "transaction_type", chartType === "value" ? "total" : dimension)
     : "hidden";
-  const granularityMode = capabilities ? filterAvailability(capabilities.spec, "granularity", dimension) : "hidden";
   const needsTransactionType = transactionTypeMode === "required";
   const supportsTransactionType = Boolean(dimension) && transactionTypeMode !== "hidden";
-  const needsGranularity = granularityMode === "required";
+  const needsGranularity = capabilities?.diagram.needs_granularity ?? false;
   const supportsAccountFilter = capabilities?.spec.filters.includes("account_id") ?? false;
+  const isValue = chartType === "value";
+  const isPercent = isValue && metric === "percent";
+  const effectiveDimension = isValue ? "total" : dimension;
+  const dimensionMetrics = capabilities?.metricsByDimension[effectiveDimension] ?? [];
+  const scalarMetrics = dimensionMetrics.filter((value): value is "sum" | "count" => value === "sum" || value === "count");
   // Some dimensions can't use every metric ("item" rows carry their own
   // amount — count would always be 1) — the manifest says which, so the
   // picker never offers a pair the backend would reject. withoutForbiddenMetrics
   // also tolerates a manifest cached from an older backend that predates the
   // field, which would otherwise crash the whole page on chart-type select.
-  const metricOptions = withoutForbiddenMetrics(capabilities?.metrics ?? [], capabilities?.spec, dimension);
+  const metricOptions = withoutForbiddenMetrics(dimensionMetrics, capabilities?.spec, effectiveDimension);
 
   function handleClose() {
     onClose();
@@ -141,9 +169,15 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
     // the new one (Line only ever offers "total") — clear rather than carry
     // over a now-invalid selection. List settings reset to their defaults
     // so switching to a list never inherits a stale sort/limit.
-    setDimension("");
+    setDimension(type === "value" ? "total" : "");
     setMetric("");
+    setTransactionType("");
     setGranularity("");
+    setPercentMode(EMPTY_FORM.percentMode);
+    setValueSumMode(EMPTY_FORM.valueSumMode);
+    setPercentMetric(EMPTY_FORM.percentMetric);
+    setDenominatorMetric(EMPTY_FORM.denominatorMetric);
+    setDenominatorTransactionType(EMPTY_FORM.denominatorTransactionType);
     setSort(EMPTY_FORM.sort);
     setLimit(EMPTY_FORM.limit);
     setError(null);
@@ -152,8 +186,9 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     setError(null);
-    if (!chartType || !dimension || !metric || !capabilities) return;
-    if (!capabilities.dimensions.includes(dimension) || !metricOptions.includes(metric)) return;
+    const selectedDimension = chartType === "value" ? "total" : dimension;
+    if (!chartType || !selectedDimension || !metric || !capabilities) return;
+    if (!capabilities.dimensions.includes(selectedDimension) || !metricOptions.includes(metric)) return;
     if (!title.trim()) {
       setError(t("dashboard.widgets.errorTitle"));
       return;
@@ -178,17 +213,28 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
       data_spec: capabilities.data_spec,
       type: chartType,
       title: title.trim(),
-      dimension: dimension as WidgetDimension,
+      dimension: selectedDimension as WidgetDimension,
       metric: metric as WidgetMetric,
-      transaction_type: supportsTransactionType && transactionType
-        ? (transactionType as TransactionType)
-        : null,
+      value_sum_mode: isValue && metric === "sum" ? valueSumMode : null,
+      percent_mode: isPercent ? percentMode : null,
+      percent_metric: isPercent ? percentMetric : null,
+      denominator_metric: isPercent ? denominatorMetric : null,
+      denominator_transaction_type: isPercent ? (denominatorTransactionType || null) as TransactionType | null : null,
+      transaction_type: isPercent && percentMode === "net"
+        ? null
+        : isValue && metric === "sum" && valueSumMode === "net"
+          ? null
+          : isPercent && percentMode === "filtered"
+            ? (transactionType || null) as TransactionType | null
+            : supportsTransactionType && transactionType
+              ? (transactionType as TransactionType)
+              : null,
       granularity: needsGranularity ? (granularity as WidgetGranularity) : null,
       account_id: supportsAccountFilter && accountId ? Number(accountId) : null,
       sort: chartType === "list" ? sort : null,
       limit: chartType === "list" && limitIsValid ? parsedLimit : null,
     };
-    onSubmit(payload);
+    onSubmit(normalizeDashboardWidgetInput(payload));
     handleClose();
   }
 
@@ -210,6 +256,11 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
               setDimension("");
               setMetric("");
               setTransactionType("");
+              setPercentMode(EMPTY_FORM.percentMode);
+              setValueSumMode(EMPTY_FORM.valueSumMode);
+              setPercentMetric(EMPTY_FORM.percentMetric);
+              setDenominatorMetric(EMPTY_FORM.denominatorMetric);
+              setDenominatorTransactionType(EMPTY_FORM.denominatorTransactionType);
               setGranularity("");
               setAccountId("");
               setSort(EMPTY_FORM.sort);
@@ -225,7 +276,7 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
         </div>
         <div>
           <Label>{t("dashboard.widgets.chartTypeLabel")}</Label>
-          <div className="mt-1.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="mt-1.5 grid grid-cols-2 gap-2 sm:grid-cols-5">
             {chartTypes.map((type) => {
               const Icon = CHART_TYPE_ICONS[type];
               const selected = chartType === type;
@@ -261,8 +312,9 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
               />
             </div>
 
-            <div>
-              <Label htmlFor="widget-dimension">{t("dashboard.widgets.dimensionLabel")}</Label>
+            {chartType !== "value" && (
+              <div>
+                <Label htmlFor="widget-dimension">{t("dashboard.widgets.dimensionLabel")}</Label>
               <Select
                 id="widget-dimension"
                 value={dimension}
@@ -272,7 +324,10 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
                   // A metric valid for the previous dimension can be
                   // forbidden for the new one ("transaction" only supports
                   // sum) — clear rather than submit an invalid pair.
-                  if (metric && withoutForbiddenMetrics([metric], capabilities?.spec, nextDimension).length === 0) {
+                  if (metric && (
+                    !capabilities?.metricsByDimension[nextDimension]?.includes(metric)
+                    || withoutForbiddenMetrics([metric], capabilities?.spec, nextDimension).length === 0
+                  )) {
                     setMetric("");
                   }
                 }}
@@ -287,7 +342,8 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
                   </option>
                 ))}
               </Select>
-            </div>
+              </div>
+            )}
 
             <div>
               <Label htmlFor="widget-metric">{t("dashboard.widgets.metricLabel")}</Label>
@@ -308,7 +364,7 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
               </Select>
             </div>
 
-            {supportsTransactionType && (
+            {supportsTransactionType && !isPercent && !(isValue && metric === "sum" && valueSumMode === "net") && (
               <div>
                 <Label htmlFor="widget-transaction-type">{t("dashboard.widgets.transactionTypeLabel")}</Label>
                 <Select
@@ -327,7 +383,85 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
               </div>
             )}
 
-            {needsGranularity && (
+            {isValue && metric === "sum" && (
+              <div>
+                <Label htmlFor="widget-value-sum-mode">{t("dashboard.widgets.valueSumModeLabel")}</Label>
+                <Select
+                  id="widget-value-sum-mode"
+                  value={valueSumMode}
+                  onChange={(event) => {
+                    const nextMode = event.target.value as ValueSumMode;
+                    setValueSumMode(nextMode);
+                    if (nextMode === "net") setTransactionType("");
+                  }}
+                >
+                  <option value="filtered">{t("dashboard.widgets.valueSumMode.filtered")}</option>
+                  <option value="net">{t("dashboard.widgets.valueSumMode.net")}</option>
+                </Select>
+              </div>
+            )}
+
+            {isPercent && (
+              <div className="space-y-3 rounded-lg border border-border p-3">
+                <div>
+                  <Label htmlFor="widget-percent-mode">{t("dashboard.widgets.percentModeLabel")}</Label>
+                  <Select id="widget-percent-mode" value={percentMode} onChange={(event) => {
+                    const nextMode = event.target.value as PercentMode;
+                    setPercentMode(nextMode);
+                    if (nextMode === "net") {
+                      setTransactionType("");
+                      setPercentMetric("sum");
+                      setDenominatorMetric("sum");
+                    }
+                  }}>
+                    <option value="filtered">{t("dashboard.widgets.percentMode.filtered")}</option>
+                    <option value="net">{t("dashboard.widgets.percentMode.net")}</option>
+                  </Select>
+                </div>
+                {percentMode === "filtered" && (
+                  <div>
+                    <Label htmlFor="widget-percent-transaction-type">{t("dashboard.widgets.percentNumeratorTypeLabel")}</Label>
+                    <Select id="widget-percent-transaction-type" value={transactionType} onChange={(event) => setTransactionType(event.target.value as TransactionType | "")}>
+                      <option value="">{t("dashboard.widgets.allTransactionTypesOption")}</option>
+                      {(capabilities.spec.filter_options.transaction_type ?? []).map((type) => (
+                        <option key={type} value={type}>{t(`transactions.${type}` as TranslationKey)}</option>
+                      ))}
+                    </Select>
+                  </div>
+                )}
+                <div>
+                  <Label htmlFor="widget-percent-metric">{t("dashboard.widgets.percentNumeratorMetricLabel")}</Label>
+                  <Select id="widget-percent-metric" value={percentMode === "net" ? "sum" : percentMetric} onChange={(event) => {
+                    const nextMetric = event.target.value as "sum" | "count";
+                    setPercentMetric(nextMetric);
+                    setDenominatorMetric(nextMetric);
+                  }}>
+                    {(percentMode === "net" ? scalarMetrics.filter((value) => value === "sum") : scalarMetrics).map((value) => <option key={value} value={value}>{t(`dashboard.widgets.metric.${value}` as TranslationKey)}</option>)}
+                  </Select>
+                </div>
+                <div>
+                  <Label htmlFor="widget-denominator-metric">{t("dashboard.widgets.percentDenominatorMetricLabel")}</Label>
+                  <Select id="widget-denominator-metric" value={denominatorMetric} onChange={(event) => setDenominatorMetric(event.target.value as "sum" | "count")}>
+                    {scalarMetrics.map((value) => (
+                      <option key={value} value={value} disabled={value !== percentMetric || (percentMode === "net" && value !== "sum")}>
+                        {t(`dashboard.widgets.metric.${value}` as TranslationKey)}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <div>
+                  <Label htmlFor="widget-denominator-type">{t("dashboard.widgets.percentDenominatorTypeLabel")}</Label>
+                  <Select id="widget-denominator-type" value={denominatorTransactionType} onChange={(event) => setDenominatorTransactionType(event.target.value as TransactionType | "")}>
+                    <option value="">{t("dashboard.widgets.allTransactionTypesOption")}</option>
+                    {(capabilities.spec.filter_options.transaction_type ?? []).map((type) => (
+                      <option key={type} value={type}>{t(`transactions.${type}` as TranslationKey)}</option>
+                    ))}
+                  </Select>
+                </div>
+              </div>
+            )}
+
+            {needsGranularity && !isValue && (
               <div>
                 <Label htmlFor="widget-granularity">{t("dashboard.widgets.granularityLabel")}</Label>
                 <Select
@@ -399,7 +533,7 @@ export function AddWidgetModal({ open, onClose, widget, onSubmit }: AddWidgetMod
           <Button type="button" variant="secondary" onClick={handleClose}>
             {t("common.cancel")}
           </Button>
-           <Button type="submit" disabled={!capabilities || !dimension || !metric}>
+          <Button type="submit" disabled={!capabilities || (chartType !== "value" && !dimension) || !metric}>
             {widget ? t("dashboard.widgets.saveEditButton") : t("dashboard.widgets.saveButton")}
           </Button>
         </div>

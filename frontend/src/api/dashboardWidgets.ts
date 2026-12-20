@@ -25,17 +25,25 @@ export function getWidgetCapabilities(
       && candidate.compatible_diagrams.includes(diagram.type)
     );
     if (spec) {
+      const metricsByDimension = Object.fromEntries(
+        spec.dimensions
+          .filter((dimension) => diagram.allowed_dimensions.includes(dimension))
+          .map((dimension) => {
+            const candidates = spec.metrics_by_dimension?.[dimension]
+              ?? [...spec.metrics, ...(dimension === "total" ? ["percent"] : [])];
+            const allowed = diagram.allowed_metrics_by_dimension?.[dimension] ?? diagram.allowed_metrics;
+            return [dimension, candidates.filter((metric) => allowed.includes(metric))];
+          }),
+      );
       return {
         data_source: source.id,
         data_spec: spec.id,
         diagram,
         spec,
-        dimensions: spec.dimensions.filter(
-          (dimension) =>
-            spec.dimension_kinds[dimension] === diagram.dataset_kind
-            && diagram.allowed_dimensions.includes(dimension),
-        ),
-        metrics: spec.metrics.filter((metric) => diagram.allowed_metrics.includes(metric)),
+        dimensions: spec.dimensions.filter((dimension) => diagram.allowed_dimensions.includes(dimension)),
+        metricsByDimension,
+        metrics: [...new Set(Object.values(metricsByDimension).flat())]
+          .filter((metric) => diagram.allowed_metrics.includes(metric)),
       };
     }
   }

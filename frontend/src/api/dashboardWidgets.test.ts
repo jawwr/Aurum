@@ -15,18 +15,21 @@ const manifest: DashboardWidgetManifest = {
         {
           id: "analytics",
           dimensions: ["category", "total"],
-          metrics: ["sum", "count"],
+          metrics: ["sum", "count", "percent"],
           filters: ["transaction_type", "account_id", "granularity"],
           required_parameters: ["dimension", "metric"],
           dimension_kinds: { category: "categorical", total: "time_series" },
-          required_by_dimension: { total: ["granularity"] },
+          metrics_by_dimension: { category: ["sum", "count"], total: ["sum", "count", "percent"] },
+          result_kinds_by_dimension: { total: ["time_series", "scalar"] },
+          metric_result_kinds: { percent: ["scalar"] },
+          required_by_dimension: {},
           forbidden_by_dimension: { category: ["granularity"] },
           forbidden_metrics_by_dimension: {},
           filter_options: {
             transaction_type: ["expense", "income", "transfer"],
             granularity: ["day", "week", "month"],
           },
-          compatible_diagrams: ["pie", "bar", "line"],
+          compatible_diagrams: ["pie", "bar", "line", "value"],
         },
       ],
     },
@@ -48,6 +51,15 @@ const manifest: DashboardWidgetManifest = {
       needs_granularity: true,
       compatible_data_specs: ["transactions:analytics"],
     },
+    {
+      type: "value",
+      dataset_kind: "scalar",
+      allowed_dimensions: ["total"],
+      allowed_metrics: ["sum", "count", "percent"],
+      allowed_metrics_by_dimension: { total: ["sum", "count", "percent"] },
+      needs_granularity: false,
+      compatible_data_specs: ["transactions:analytics"],
+    },
   ],
 };
 
@@ -57,13 +69,23 @@ describe("getWidgetCapabilities", () => {
       data_source: "transactions",
       data_spec: "analytics",
       dimensions: ["category"],
+      metricsByDimension: { category: ["sum", "count"] },
       metrics: ["sum", "count"],
     });
   });
 
   it("keeps time-series dimensions available only to compatible diagrams", () => {
     expect(getWidgetCapabilities(manifest, "line")?.dimensions).toEqual(["total"]);
+    expect(getWidgetCapabilities(manifest, "line")?.metricsByDimension).toEqual({ total: ["sum", "count"] });
     expect(getWidgetCapabilities(manifest, "pie")?.dimensions).not.toContain("total");
+  });
+
+  it("offers Value only with total and its scalar metrics, including percent", () => {
+    expect(getWidgetCapabilities(manifest, "value")).toMatchObject({
+      dimensions: ["total"],
+      metricsByDimension: { total: ["sum", "count", "percent"] },
+      metrics: ["sum", "count", "percent"],
+    });
   });
 
   it("uses the manifest to exclude ungrouped items from pie while retaining them in list", () => {
