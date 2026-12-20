@@ -5,6 +5,39 @@ import type { DashboardConfig, DashboardWidgetConfig, DashboardWidgetInput, Widg
 export const DEFAULT_LIST_SORT: WidgetSort = "none";
 export const DEFAULT_LIST_LIMIT = 5;
 
+/** `crypto.randomUUID()` is unavailable in some browsers when the app is
+ * opened over plain HTTP on a LAN address. Widget IDs only need to be unique
+ * within the saved Dashboard, so keep creation working in that context too. */
+export function createDashboardWidgetId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return `widget-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+/** Normalize dependent Value fields at the form boundary as well as in the
+ * controls, so saved configs cannot retain a hidden numerator filter or an
+ * invalid count-based net calculation. */
+export function normalizeDashboardWidgetInput(input: DashboardWidgetInput): DashboardWidgetInput {
+  const isPercent = input.type === "value" && input.metric === "percent";
+  const isValueSum = input.type === "value" && input.metric === "sum";
+  const isNetSum = isValueSum && input.value_sum_mode === "net";
+  const isNetPercent = isPercent && input.percent_mode === "net";
+  const percentMode = isPercent ? input.percent_mode ?? "filtered" : null;
+  const percentMetric = isNetPercent ? "sum" : isPercent ? input.percent_metric ?? "sum" : null;
+  return {
+    ...input,
+    dimension: input.type === "value" ? "total" : input.dimension,
+    granularity: input.type === "value" ? null : input.granularity,
+    transaction_type: isNetPercent || isNetSum ? null : input.transaction_type,
+    value_sum_mode: isValueSum ? input.value_sum_mode ?? "filtered" : null,
+    percent_mode: percentMode,
+    percent_metric: percentMetric,
+    denominator_metric: isPercent ? percentMetric : null,
+    denominator_transaction_type: isPercent ? input.denominator_transaction_type ?? null : null,
+  };
+}
+
 export function cloneDashboardConfig(config: DashboardConfig): DashboardConfig {
   return structuredClone(config);
 }

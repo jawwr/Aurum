@@ -11,7 +11,7 @@ from decimal import Decimal
 from typing import Literal
 
 
-DatasetKind = Literal["categorical", "time_series"]
+DatasetKind = Literal["categorical", "time_series", "scalar"]
 
 
 @dataclass(frozen=True)
@@ -52,12 +52,14 @@ class Dataset:
     kind: DatasetKind = "categorical"
 
     def __post_init__(self) -> None:
-        if self.kind not in {"categorical", "time_series"}:
+        if self.kind not in {"categorical", "time_series", "scalar"}:
             raise ValueError("Unsupported dataset kind")
         if len({item.key for item in self.items}) != len(self.items):
             raise ValueError("Dataset item keys must be unique")
         if self.kind == "time_series":
             if any(item.time_bucket is None or not item.series_key for item in self.items):
                 raise ValueError("Time-series items require a bucket and series key")
-        elif any(item.time_bucket is not None for item in self.items):
+        elif self.kind == "categorical" and any(item.time_bucket is not None for item in self.items):
             raise ValueError("Categorical items cannot have time buckets")
+        elif self.kind == "scalar" and len(self.items) > 1:
+            raise ValueError("Scalar datasets can contain at most one item")

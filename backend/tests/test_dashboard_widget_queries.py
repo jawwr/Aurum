@@ -11,7 +11,7 @@ from app.models.enums import CategoryKind, TransactionType
 from app.models.tag import Tag
 from app.models.transaction import Transaction, TransactionSplit
 from app.services.data_sources import get_data_source
-from app.services.diagrams import LineDiagram, ListDiagram
+from app.services.diagrams import LineDiagram, ListDiagram, ValueDiagram
 
 
 @pytest_asyncio.fixture
@@ -264,3 +264,169 @@ async def test_month_bucket_and_no_account_filter(test_sessionmaker, analytics_r
         assert [(item.time_bucket, item.value) for item in dataset.items] == [(date(2026, 8, 1), value)]
         all_accounts = await _spec(analytics_rows, "total", metric, granularity="month", account_id=None).fetch(session)
         assert all_accounts.items[0].value == (190 if metric == "sum" else 4)
+
+
+@pytest.mark.parametrize(
+    "metric,transaction_type,expected",
+    [
+        ("sum", "income", Decimal("1000")),
+        ("sum", "expense", Decimal("-90")),
+        ("count", "income", Decimal("1")),
+        ("count", "expense", Decimal("3")),
+    ],
+)
+async def test_value_scalar_aggregates_selected_transaction_type_and_month(
+    test_sessionmaker, analytics_rows, metric, transaction_type, expected,
+):
+    async with test_sessionmaker() as session:
+        dataset = await _spec(
+            analytics_rows,
+            "total",
+            metric,
+            granularity=None,
+            transaction_type=transaction_type,
+        ).fetch(session)
+
+    assert dataset.kind == "scalar"
+    assert len(dataset.items) == 1
+    assert dataset.items[0].value == expected
+    diagram = ValueDiagram().render(dataset)
+    assert (diagram.kind, diagram.value, diagram.points) == ("scalar", expected, [])
+
+
+@pytest.mark.parametrize("metric", ["sum", "count"])
+async def test_value_scalar_account_filter_and_empty_period_return_zero(
+    test_sessionmaker, analytics_rows, metric,
+):
+    rows = analytics_rows
+    async with test_sessionmaker() as session:
+        selected_account = await _spec(
+            rows, "total", metric, granularity=None, transaction_type="expense", account_id=rows["other"],
+        ).fetch(session)
+        missing_account = await _spec(
+            rows, "total", metric, granularity=None, transaction_type="expense", account_id=-1,
+        ).fetch(session)
+
+    expected = Decimal("-100") if metric == "sum" else Decimal("1")
+    assert selected_account.items[0].value == expected
+    assert missing_account.kind == "scalar"
+    assert missing_account.items[0].value == Decimal("0")
+
+
+@pytest.mark.parametrize(
+    "numerator_metric,denominator_metric,numerator_type,denominator_type,expected",
+    [
+        ("sum", "sum", "income", "expense", Decimal("1000") / Decimal("-90") * 100),
+        ("count", "count", "income", "expense", Decimal("1") / Decimal("3") * 100),
+    ],
+)
+async def test_value_percent_uses_matching_units_and_both_type_filters(
+    test_sessionmaker, analytics_rows, numerator_metric, denominator_metric,
+    numerator_type, denominator_type, expected,
+):
+    rows = analytics_rows
+    async with test_sessionmaker() as session:
+        dataset = await _spec(
+            rows,
+            "total",
+            "percent",
+            granularity=None,
+            transaction_type=numerator_type,
+            percent_mode="filtered",
+            percent_metric=numerator_metric,
+            denominator_metric=denominator_metric,
+            denominator_transaction_type=denominator_type,
+        ).fetch(session)
+
+    assert dataset.kind == "scalar"
+    assert len(dataset.items) == 1
+    assert dataset.items[0].value == expected
+
+
+async def test_value_percent_net_is_income_minus_expenses_and_uses_shared_filters(
+    test_sessionmaker, analytics_rows,
+):
+    rows = analytics_rows
+    async with test_sessionmaker() as session:
+        dataset = await _spec(
+            rows,
+            "total",
+            "percent",
+            granularity=None,
+            transaction_type=None,
+            account_id=rows["account"],
+            percent_mode="net",
+            percent_metric="sum",
+            denominator_metric="sum",
+            denominator_transaction_type="income",
+        ).fetch(session)
+
+    assert dataset.items[0].value == Decimal("91")
+
+
+async def test_value_sum_net_is_income_minus_expenses_and_ignores_transfers(
+    test_sessionmaker, analytics_rows,
+):
+    rows = analytics_rows
+    async with test_sessionmaker() as session:
+        dataset = await _spec(
+            rows,
+            "total",
+            "sum",
+            granularity=None,
+            transaction_type=None,
+            account_id=rows["account"],
+            value_sum_mode="net",
+        ).fetch(session)
+
+    assert dataset.items[0].value == Decimal("910")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"percent_mode": "filtered", "percent_metric": "sum", "denominator_metric": "count"},
+        {"percent_mode": "net", "percent_metric": "count", "denominator_metric": "count", "transaction_type": None},
+        {"percent_mode": "net", "percent_metric": "sum", "denominator_metric": "sum", "transaction_type": "income"},
+        {"percent_mode": "unknown", "percent_metric": "sum", "denominator_metric": "sum"},
+        {"granularity": "day", "percent_mode": "filtered", "percent_metric": "sum", "denominator_metric": "sum"},
+        {"dimension": "category", "percent_mode": "filtered", "percent_metric": "sum", "denominator_metric": "sum"},
+        {"metric": "sum", "percent_mode": "filtered", "percent_metric": "sum", "denominator_metric": "sum"},
+        {"metric": "sum", "value_sum_mode": "net", "transaction_type": "expense"},
+        {"metric": "count", "value_sum_mode": "net"},
+        {"metric": "sum", "value_sum_mode": "unknown"},
+    ],
+)
+def test_value_percent_rejects_invalid_units_modes_and_dimensions(analytics_rows, overrides):
+    config = {
+        "dimension": "total",
+        "metric": "percent",
+        "transaction_type": None,
+        "granularity": None,
+        "account_id": analytics_rows["account"],
+        "start_date": date(2026, 8, 1),
+        "end_date": date(2026, 8, 31),
+        **overrides,
+    }
+    with pytest.raises(ValueError):
+        get_data_source("transactions").create_spec("analytics", config)
+
+
+def test_value_sum_mode_is_restricted_to_value_total_and_sum(analytics_rows):
+    base = {
+        "dimension": "total",
+        "metric": "sum",
+        "transaction_type": None,
+        "granularity": None,
+        "account_id": analytics_rows["account"],
+        "start_date": date(2026, 8, 1),
+        "end_date": date(2026, 8, 31),
+        "value_sum_mode": "net",
+    }
+    for invalid in (
+        {**base, "dimension": "category"},
+        {**base, "metric": "count"},
+        {**base, "granularity": "day"},
+    ):
+        with pytest.raises(ValueError):
+            get_data_source("transactions").create_spec("analytics", invalid)

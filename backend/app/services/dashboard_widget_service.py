@@ -32,8 +32,27 @@ def _compatible_dimensions(spec_cls: type[DataSpec], diagram_cls: type[Diagram])
     return [
         dimension
         for dimension in spec_cls.dimensions
-        if spec_cls.result_kind(dimension) == diagram_cls.dataset_kind
+        if any(
+            diagram_cls.dataset_kind in spec_cls.result_kinds_for_config({
+                "dimension": dimension,
+                "metric": metric,
+                "granularity": "day" if diagram_cls.dataset_kind == "time_series" and dimension == "total" else None,
+            })
+            for metric in spec_cls.metrics_by_dimension.get(dimension, spec_cls.metrics)
+        )
         and dimension not in diagram_cls.forbidden_dimensions
+    ]
+
+
+def _compatible_metrics(spec_cls: type[DataSpec], diagram_cls: type[Diagram], dimension: str) -> list[str]:
+    metrics = list(spec_cls.metrics_by_dimension.get(dimension, spec_cls.metrics))
+    granularity = "day" if diagram_cls.dataset_kind == "time_series" and dimension == "total" else None
+    return [
+        metric
+        for metric in metrics
+        if diagram_cls.dataset_kind in spec_cls.result_kinds_for_config({
+            "dimension": dimension, "metric": metric, "granularity": granularity,
+        })
     ]
 
 
@@ -49,11 +68,19 @@ def list_widget_types() -> DashboardWidgetManifest:
                     filters=list(spec_cls.supported_filters),
                     required_parameters=list(spec_cls.required_parameters),
                     dimension_kinds=dict(spec_cls.dimension_kinds),
+                    metrics_by_dimension={key: list(value) for key, value in spec_cls.metrics_by_dimension.items()},
+                    result_kinds_by_dimension={key: list(value) for key, value in spec_cls.result_kinds_by_dimension.items()},
+                    metric_result_kinds={key: list(value) for key, value in spec_cls.metric_result_kinds.items()},
+                    configuration_parameters=list(spec_cls.configuration_parameters),
                     required_by_dimension={key: list(value) for key, value in spec_cls.required_by_dimension.items()},
                     forbidden_by_dimension={key: list(value) for key, value in spec_cls.forbidden_by_dimension.items()},
                     forbidden_metrics_by_dimension={key: list(value) for key, value in spec_cls.forbidden_metrics_by_dimension.items()},
                     filter_options={key: list(value) for key, value in spec_cls.filter_options.items()},
-                    compatible_diagrams=[diagram_cls.type for diagram_cls in DIAGRAM_REGISTRY.values() if _compatible_dimensions(spec_cls, diagram_cls)],
+                    compatible_diagrams=[
+                        diagram_cls.type
+                        for diagram_cls in DIAGRAM_REGISTRY.values()
+                        if _compatible_dimensions(spec_cls, diagram_cls)
+                    ],
                 )
                 for spec_cls in source.spec_classes.values()
             ],
@@ -71,9 +98,34 @@ def list_widget_types() -> DashboardWidgetManifest:
         diagrams.append(WidgetTypeManifestEntry(
             type=diagram_cls.type,
             dataset_kind=diagram_cls.dataset_kind,
-            allowed_dimensions=list(dict.fromkeys(dimension for _, spec_cls in compatible_specs for dimension in _compatible_dimensions(spec_cls, diagram_cls))),
-            allowed_metrics=list(dict.fromkeys(metric for _, spec_cls in compatible_specs for metric in spec_cls.metrics)),
-            needs_granularity=any("granularity" in spec_cls.required_by_dimension.get(dimension, ()) for _, spec_cls in compatible_specs for dimension in _compatible_dimensions(spec_cls, diagram_cls)),
+            dataset_kinds=[diagram_cls.dataset_kind],
+            allowed_dimensions=list(dict.fromkeys(
+                dimension
+                for _, spec_cls in compatible_specs
+                for dimension in _compatible_dimensions(spec_cls, diagram_cls)
+            )),
+            allowed_metrics=list(dict.fromkeys(
+                metric
+                for _, spec_cls in compatible_specs
+                for dimension in _compatible_dimensions(spec_cls, diagram_cls)
+                for metric in _compatible_metrics(spec_cls, diagram_cls, dimension)
+            )),
+            allowed_metrics_by_dimension={
+                dimension: list(dict.fromkeys(
+                    metric
+                    for _, spec_cls in compatible_specs
+                    if dimension in _compatible_dimensions(spec_cls, diagram_cls)
+                    for metric in _compatible_metrics(spec_cls, diagram_cls, dimension)
+                ))
+                for dimension in dict.fromkeys(
+                    dimension
+                    for _, spec_cls in compatible_specs
+                    for dimension in spec_cls.dimensions
+                    if dimension not in diagram_cls.forbidden_dimensions
+                    and _compatible_metrics(spec_cls, diagram_cls, dimension)
+                )
+            },
+            needs_granularity=diagram_cls.type.value == "line",
             compatible_data_specs=[_spec_key(source_id, spec_cls.id) for source_id, spec_cls in compatible_specs],
         ))
     return DashboardWidgetManifest(data_sources=data_sources, diagrams=diagrams)
@@ -89,7 +141,12 @@ def _fields_config(widget: DashboardWidgetConfig, *, start: date_ | None, end: d
         "metric": widget.query.metric,
         "transaction_type": widget.query.filters.transaction_type,
         "granularity": widget.query.granularity,
+        "value_sum_mode": widget.query.value_sum_mode,
         "account_id": widget.query.filters.account_id,
+        "percent_mode": widget.query.percent_mode,
+        "percent_metric": widget.query.percent_metric,
+        "denominator_metric": widget.query.denominator_metric,
+        "denominator_transaction_type": widget.query.denominator_transaction_type,
         "start_date": start,
         "end_date": end,
     }
@@ -112,8 +169,11 @@ def _build_spec(widget: DashboardWidgetConfig, start: date_ | None, end: date_ |
 
 def _validate_widget_config(widget: DashboardWidgetConfig) -> DataSpec:
     try:
+        diagram = _build_diagram(widget.visualization)
+        if diagram.type.value == "line" and widget.query.granularity is None:
+            raise ValueError("granularity is required for a line widget")
         spec = _build_spec(widget, start=None, end=None)
-        if spec.result_kind(widget.query.dimension) != _build_diagram(widget.visualization).dataset_kind:
+        if diagram.dataset_kind not in spec.result_kinds_for_config(spec.config):
             raise ValueError(f"Data spec dimension is not compatible with a {widget.visualization.type.value} widget")
         return spec
     except ValueError as exc:
@@ -131,17 +191,22 @@ async def _validate_config_references(session: AsyncSession, config: DashboardCo
 
 async def _render_widget(session: AsyncSession, widget: DashboardWidgetConfig, start: date_, end: date_) -> DashboardWidgetDataRead:
     try:
+        _validate_widget_config(widget)
         diagram = _build_diagram(widget.visualization)
         data = diagram.render(await _build_spec(widget, start=start, end=end).fetch(session))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return DashboardWidgetDataRead(
         id=widget.id,
-        data=DiagramDataRead(points=[
-            DiagramPointRead(label=point.label, value=point.value, color=point.color, element_id=point.element_id,
-                              key=point.key, icon=point.icon, time_bucket=point.time_bucket, series_key=point.series_key)
-            for point in data.points
-        ]),
+        data=DiagramDataRead(
+            kind=data.kind,
+            value=data.value,
+            points=[
+                DiagramPointRead(label=point.label, value=point.value, color=point.color, element_id=point.element_id,
+                                  key=point.key, icon=point.icon, time_bucket=point.time_bucket, series_key=point.series_key)
+                for point in data.points
+            ],
+        ),
     )
 
 

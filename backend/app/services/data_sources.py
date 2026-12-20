@@ -69,8 +69,12 @@ class DataSpec(ABC):
     dimensions: tuple[str, ...] = ()
     metrics: tuple[str, ...] = ()
     supported_filters: tuple[str, ...] = ()
+    configuration_parameters: tuple[str, ...] = ()
     required_parameters: tuple[str, ...] = ()
     dimension_kinds: Mapping[str, DatasetKind] = {}
+    metrics_by_dimension: Mapping[str, tuple[str, ...]] = {}
+    result_kinds_by_dimension: Mapping[str, tuple[DatasetKind, ...]] = {}
+    metric_result_kinds: Mapping[str, tuple[DatasetKind, ...]] = {}
     required_by_dimension: Mapping[str, tuple[str, ...]] = {}
     forbidden_by_dimension: Mapping[str, tuple[str, ...]] = {}
     forbidden_metrics_by_dimension: Mapping[str, tuple[str, ...]] = {}
@@ -88,6 +92,27 @@ class DataSpec(ABC):
             return cls.dimension_kinds[_value(dimension)]
         except KeyError as exc:
             raise ValueError(f"Unsupported dimension '{dimension}'") from exc
+
+    @classmethod
+    def result_kinds(cls, dimension: str) -> tuple[DatasetKind, ...]:
+        dimension = _value(dimension)
+        return cls.result_kinds_by_dimension.get(dimension, (cls.result_kind(dimension),))
+
+    @classmethod
+    def result_kind_for_config(cls, config: Mapping[str, Any]) -> DatasetKind:
+        return cls.result_kinds_for_config(config)[0]
+
+    @classmethod
+    def result_kinds_for_config(cls, config: Mapping[str, Any]) -> tuple[DatasetKind, ...]:
+        dimension = _value(config["dimension"])
+        metric = _value(config.get("metric"))
+        if metric in cls.metric_result_kinds:
+            return cls.metric_result_kinds[metric]
+        if dimension == "total" and metric in ("sum", "count") and config.get("granularity") is None:
+            return ("scalar",)
+        if dimension == "total" and metric in ("sum", "count") and config.get("granularity") is not None:
+            return ("time_series",)
+        return cls.result_kinds(dimension)
 
     async def validate_references(self, session: AsyncSession) -> None:
         await self.source.validate_references(session, self.config)
@@ -129,8 +154,20 @@ class TransactionAnalyticsDataSpec(DataSpec):
 
     id = "analytics"
     dimensions = ("category", "subcategory", "account", "tag", "type", "item", "total")
-    metrics = ("sum", "count")
+    metrics = ("sum", "count", "percent")
+    metrics_by_dimension = {
+        "category": ("sum", "count"),
+        "subcategory": ("sum", "count"),
+        "account": ("sum", "count"),
+        "tag": ("sum", "count"),
+        "type": ("sum", "count"),
+        "item": ("sum",),
+        "total": ("sum", "count", "percent"),
+    }
     supported_filters = ("transaction_type", "account_id", "start_date", "end_date", "granularity")
+    configuration_parameters = (
+        "value_sum_mode", "percent_mode", "percent_metric", "denominator_metric", "denominator_transaction_type",
+    )
     required_parameters = ("dimension", "metric")
     dimension_kinds: Mapping[str, DatasetKind] = {
         "category": "categorical",
@@ -141,9 +178,12 @@ class TransactionAnalyticsDataSpec(DataSpec):
         "item": "categorical",
         "total": "time_series",
     }
-    required_by_dimension = {
-        "total": ("granularity",),
-    }
+    result_kinds_by_dimension: Mapping[str, tuple[DatasetKind, ...]] = {"total": ("time_series", "scalar")}
+    metric_result_kinds: Mapping[str, tuple[DatasetKind, ...]] = {"percent": ("scalar",)}
+    # Granularity is required by the Line visualization, not by the total
+    # dimension itself: sum/count without it produce scalar Value data, while
+    # percent is always scalar. Line requirements are exposed by its manifest.
+    required_by_dimension = {}
     forbidden_by_dimension = {
         "category": ("granularity",),
         "subcategory": ("granularity",),
@@ -165,7 +205,7 @@ class TransactionAnalyticsDataSpec(DataSpec):
 
     @classmethod
     def validate_config(cls, config: Mapping[str, Any]) -> None:
-        allowed = set(cls.required_parameters) | set(cls.supported_filters) | {"signed_amounts"}
+        allowed = set(cls.required_parameters) | set(cls.supported_filters) | set(cls.configuration_parameters) | {"signed_amounts"}
         unknown = sorted(set(config) - allowed)
         if unknown:
             raise ValueError(f"Unsupported filter or parameter '{unknown[0]}'")
@@ -180,6 +220,8 @@ class TransactionAnalyticsDataSpec(DataSpec):
             raise ValueError(f"'{dimension}' is not a supported transaction dimension")
         if metric not in cls.metrics:
             raise ValueError(f"'{metric}' is not a supported transaction metric")
+        if metric not in cls.metrics_by_dimension.get(dimension, ()):
+            raise ValueError(f"metric '{metric}' is not supported for dimension '{dimension}'")
 
         for name in cls.required_by_dimension.get(dimension, ()):
             if config.get(name) is None:
@@ -187,9 +229,44 @@ class TransactionAnalyticsDataSpec(DataSpec):
         for name in cls.forbidden_by_dimension.get(dimension, ()):
             if config.get(name) is not None:
                 raise ValueError(f"{name} must be omitted for dimension '{dimension}'")
+        if dimension == "total":
+            if metric == "percent" and config.get("granularity") is not None:
+                raise ValueError("percent does not support granularity")
+            if metric in ("sum", "count") and config.get("granularity") is not None and _value(config["granularity"]) not in cls.filter_options["granularity"]:
+                raise ValueError("granularity is not supported")
         for name in cls.forbidden_metrics_by_dimension.get(dimension, ()):
             if metric == name:
                 raise ValueError(f"metric '{metric}' is not supported for dimension '{dimension}'")
+        percent_mode = config.get("percent_mode")
+        value_sum_mode = config.get("value_sum_mode")
+        percent_metric = _value(config.get("percent_metric"))
+        denominator_metric = _value(config.get("denominator_metric"))
+        denominator_type = _value(config.get("denominator_transaction_type"))
+        if metric == "percent":
+            if value_sum_mode is not None:
+                raise ValueError("value_sum_mode is only supported for the sum metric")
+            if dimension != "total" or config.get("granularity") is not None:
+                raise ValueError("percent requires dimension 'total' without granularity")
+            if percent_mode not in ("filtered", "net"):
+                raise ValueError("percent_mode must be 'filtered' or 'net'")
+            if percent_metric not in ("sum", "count") or denominator_metric not in ("sum", "count"):
+                raise ValueError("percent requires supported percent_metric and denominator_metric")
+            if percent_metric != denominator_metric:
+                raise ValueError("percent metrics must use the same unit")
+            if percent_mode == "net" and (percent_metric != "sum" or config.get("transaction_type") is not None):
+                raise ValueError("net percent requires sum and does not support a numerator transaction_type filter")
+            if denominator_type not in (None, "income", "expense", "transfer"):
+                raise ValueError("denominator_transaction_type is not supported")
+        else:
+            if value_sum_mode is not None:
+                if metric != "sum" or dimension != "total" or config.get("granularity") is not None:
+                    raise ValueError("value_sum_mode is only supported for scalar total sums")
+                if value_sum_mode not in ("filtered", "net"):
+                    raise ValueError("value_sum_mode must be 'filtered' or 'net'")
+                if value_sum_mode == "net" and config.get("transaction_type") is not None:
+                    raise ValueError("net sum does not support a transaction_type filter")
+            if any(config.get(name) is not None for name in cls.configuration_parameters[1:]):
+                raise ValueError("percent parameters are only supported for the percent metric")
         for name, options in cls.filter_options.items():
             if config.get(name) is not None and _value(config[name]) not in options:
                 raise ValueError(f"{name} is not supported")
@@ -356,6 +433,65 @@ class TransactionAnalyticsDataSpec(DataSpec):
             for transaction_id, description, amount, icon, color in rows
         ]
 
+    async def _aggregate(
+        self,
+        session: AsyncSession,
+        metric: str,
+        *,
+        transaction_type: str | None,
+        signed: bool = False,
+    ) -> Decimal:
+        statement = select(_metric_column(metric, signed=signed)).select_from(Transaction)
+        config = {
+            **self.config,
+            "transaction_type": transaction_type,
+            "account_id": self.config.get("account_id"),
+            "start_date": self.config.get("start_date"),
+            "end_date": self.config.get("end_date"),
+        }
+        statement = self.source.filter_query(statement, config)
+        value = (await session.execute(statement)).scalar_one()
+        return _decimal(value or 0)
+
+    async def _scalar_total(self, session: AsyncSession) -> Dataset:
+        if self.metric == "sum" and self.config.get("value_sum_mode") == "net":
+            income = await self._aggregate(session, "sum", transaction_type="income")
+            expenses = await self._aggregate(session, "sum", transaction_type="expense")
+            value = income - expenses
+        elif self.metric in ("sum", "count"):
+            value = await self._aggregate(
+                session,
+                self.metric,
+                transaction_type=_value(self.config.get("transaction_type")),
+                signed=self.metric == "sum",
+            )
+        elif self.config["percent_mode"] == "net":
+            income = await self._aggregate(session, "sum", transaction_type="income")
+            expenses = await self._aggregate(session, "sum", transaction_type="expense")
+            numerator = income - expenses
+            denominator = await self._aggregate(
+                session, self.config["denominator_metric"],
+                transaction_type=_value(self.config.get("denominator_transaction_type")),
+                signed=self.config["denominator_metric"] == "sum",
+            )
+            value = numerator / denominator * 100 if denominator else Decimal("0")
+        else:
+            numerator = await self._aggregate(
+                session, self.config["percent_metric"],
+                transaction_type=_value(self.config.get("transaction_type")),
+                signed=self.config["percent_metric"] == "sum",
+            )
+            denominator = await self._aggregate(
+                session, self.config["denominator_metric"],
+                transaction_type=_value(self.config.get("denominator_transaction_type")),
+                signed=self.config["denominator_metric"] == "sum",
+            )
+            value = numerator / denominator * 100 if denominator else Decimal("0")
+        return Dataset(
+            kind="scalar",
+            items=[DatasetItem(element_id=None, key="value:total", name="Value", value=value)],
+        )
+
     async def _total_items(self, session: AsyncSession) -> list[DatasetItem]:
         granularity = _value(self.config["granularity"])
         bucket = func.date_trunc(granularity, Transaction.date)
@@ -379,6 +515,8 @@ class TransactionAnalyticsDataSpec(DataSpec):
         ]
 
     async def fetch(self, session: AsyncSession) -> Dataset:
+        if self.dimension == "total" and self.config["metric"] in ("sum", "count", "percent") and self.config.get("granularity") is None:
+            return await self._scalar_total(session)
         if self.dimension == "category":
             items = await self._category_items(session)
         elif self.dimension == "subcategory":

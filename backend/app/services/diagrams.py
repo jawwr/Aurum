@@ -32,7 +32,9 @@ class DiagramPoint:
 
 @dataclass
 class DiagramData:
+    kind: str = "categorical"
     points: list[DiagramPoint] = field(default_factory=list)
+    value: Decimal | None = None
 
 
 class Diagram(ABC):
@@ -124,6 +126,18 @@ class LineDiagram(Diagram):
         return DiagramData(points=points)
 
 
+class ValueDiagram(Diagram):
+    type = WidgetType.VALUE
+    dataset_kind = "scalar"
+
+    def render(self, dataset: Dataset) -> DiagramData:
+        self.validate_dataset(dataset)
+        if len(dataset.items) > 1:
+            raise ValueError("A value diagram requires at most one aggregated value")
+        value = dataset.items[0].value if dataset.items else Decimal("0")
+        return DiagramData(kind="scalar", value=value)
+
+
 class ListDiagram(Diagram):
     """A vertical analytical list: one row per aggregated group.
 
@@ -176,4 +190,5 @@ DIAGRAM_REGISTRY: dict[WidgetType, type[Diagram]] = {
     WidgetType.BAR: BarDiagram,
     WidgetType.LINE: LineDiagram,
     WidgetType.LIST: ListDiagram,
+    WidgetType.VALUE: ValueDiagram,
 }

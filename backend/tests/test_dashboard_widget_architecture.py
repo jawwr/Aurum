@@ -17,7 +17,7 @@ from app.services.data_sources import (
     register_data_source,
 )
 from app.services.dataset import Dataset, DatasetItem
-from app.services.diagrams import DIAGRAM_REGISTRY, BarDiagram, LineDiagram, ListDiagram, PieDiagram
+from app.services.diagrams import DIAGRAM_REGISTRY, BarDiagram, LineDiagram, ListDiagram, PieDiagram, ValueDiagram
 import app.services.diagrams as diagrams_module
 
 from tests.helpers import money, txn_payload as _txn
@@ -72,7 +72,6 @@ def test_registry_rejects_duplicate_and_empty_source_ids():
         _config(metric="average"),
         _config(dimension=WidgetDimension.TYPE, transaction_type=TransactionType.EXPENSE),
         _config(dimension=WidgetDimension.CATEGORY, granularity="day"),
-        _config(dimension=WidgetDimension.TOTAL, granularity=None),
         _config(dimension=WidgetDimension.ITEM, metric="count"),
         _config(dimension=WidgetDimension.ITEM, metric="sum", granularity="day"),
         _config(unexpected_filter=True),
@@ -174,6 +173,14 @@ def test_dataset_supports_stable_keys_metadata_and_aggregate_items():
     assert time_series.items[0].time_bucket == date(2026, 8, 1)
     assert time_series.items[0].series_key == "total"
     assert DatasetItem(element_id=1, key="numeric", name="Numeric", value=10).value == Decimal("10")
+    scalar = Dataset(kind="scalar", items=[DatasetItem(element_id=None, key="value", name="Value", value=10)])
+    assert ValueDiagram().render(scalar).value == Decimal("10")
+    assert ValueDiagram().render(Dataset(kind="scalar")).value == Decimal("0")
+    with pytest.raises(ValueError, match="at most one"):
+        Dataset(kind="scalar", items=[
+            DatasetItem(element_id=None, key="one", name="One", value=1),
+            DatasetItem(element_id=None, key="two", name="Two", value=2),
+        ])
 
 
 def test_diagrams_only_depend_on_dataset_and_not_transaction_orm_models():
@@ -425,7 +432,10 @@ async def test_get_and_put_return_separate_config_and_calculated_data(client: As
     body = response.json()
     assert body["config"]["schema_version"] == 1
     assert body["config"]["widgets"][0]["id"] == "widget-1"
-    assert body["widgets"] == [{"id": "widget-1", "data": {"points": []}}]
+    assert body["widgets"] == [{
+        "id": "widget-1",
+        "data": {"kind": "categorical", "points": [], "value": None},
+    }]
 
     await client.post(
         "/transactions",
@@ -497,28 +507,39 @@ async def test_widget_manifest_describes_sources_specs_and_visualization_compati
     assert source["id"] == "transactions"
     assert spec["id"] == "analytics"
     assert spec["dimensions"] == ["category", "subcategory", "account", "tag", "type", "item", "total"]
-    assert spec["metrics"] == ["sum", "count"]
+    assert spec["metrics"] == ["sum", "count", "percent"]
+    assert spec["metrics_by_dimension"]["total"] == ["sum", "count", "percent"]
+    assert spec["metrics_by_dimension"]["item"] == ["sum"]
     assert spec["filters"] == ["transaction_type", "account_id", "start_date", "end_date", "granularity"]
     assert spec["required_parameters"] == ["dimension", "metric"]
     assert spec["dimension_kinds"]["total"] == "time_series"
     assert spec["dimension_kinds"]["item"] == "categorical"
-    assert spec["required_by_dimension"]["total"] == ["granularity"]
+    assert spec["required_by_dimension"] == {}
     assert spec["forbidden_by_dimension"]["type"] == ["transaction_type", "granularity"]
     assert spec["forbidden_by_dimension"]["item"] == ["granularity"]
     assert spec["forbidden_metrics_by_dimension"]["item"] == ["count"]
     assert spec["filter_options"]["granularity"] == ["day", "week", "month"]
-    assert spec["compatible_diagrams"] == ["pie", "bar", "line", "list"]
-    assert {entry["type"] for entry in body["diagrams"]} == {"pie", "bar", "line", "list"}
+    assert spec["compatible_diagrams"] == ["pie", "bar", "line", "list", "value"]
+    assert {entry["type"] for entry in body["diagrams"]} == {"pie", "bar", "line", "list", "value"}
     diagrams = {entry["type"]: entry for entry in body["diagrams"]}
     assert diagrams["pie"]["allowed_dimensions"] == ["category", "subcategory", "account", "tag", "type"]
     assert diagrams["bar"]["dataset_kind"] == "categorical"
     assert diagrams["bar"]["allowed_dimensions"] == ["category", "subcategory", "account", "tag", "type"]
     assert diagrams["line"]["allowed_dimensions"] == ["total"]
+    assert diagrams["line"]["allowed_metrics"] == ["sum", "count"]
+    assert diagrams["line"]["allowed_metrics_by_dimension"] == {"total": ["sum", "count"]}
     assert diagrams["line"]["needs_granularity"] is True
     assert diagrams["list"]["dataset_kind"] == "categorical"
     assert diagrams["list"]["allowed_dimensions"] == ["category", "subcategory", "account", "tag", "type", "item"]
     assert diagrams["list"]["allowed_metrics"] == ["sum", "count"]
     assert diagrams["list"]["needs_granularity"] is False
+    assert diagrams["value"]["allowed_dimensions"] == ["total"]
+    assert diagrams["value"]["allowed_metrics"] == ["sum", "count", "percent"]
+    assert diagrams["value"]["allowed_metrics_by_dimension"] == {
+        "total": ["sum", "count", "percent"],
+    }
+    assert diagrams["value"]["dataset_kind"] == "scalar"
+    assert diagrams["value"]["needs_granularity"] is False
     assert all(entry["compatible_data_specs"] == ["transactions:analytics"] for entry in body["diagrams"])
 
 
@@ -553,6 +574,157 @@ async def test_widget_endpoint_rejects_unknown_source_spec_and_incompatible_diag
     )
     assert missing_account.status_code == 400
     assert missing_account.json()["detail"] == "Account not found"
+
+
+def _value_widget(widget_id="value-1", *, metric="sum", transaction_type="expense", account_id=None, **query_fields):
+    return _widget(
+        widget_id,
+        title="Monthly value",
+        query={
+            "dimension": "total",
+            "metric": metric,
+            "filters": {"transaction_type": transaction_type, "account_id": account_id},
+            "granularity": None,
+            **query_fields,
+        },
+        visualization={"type": "value", "options": {}},
+    )
+
+
+@pytest.mark.parametrize("metric,expected", [("sum", Decimal("-75.00")), ("count", Decimal("2"))])
+async def test_value_widget_returns_one_scalar_for_selected_month_and_filters(
+    client: AsyncClient, account_id, categories, metric, expected,
+):
+    await client.post(
+        "/transactions",
+        json=_txn(account_id, amount="50.00", category_id=categories["Groceries"]["id"], date="2026-08-01"),
+    )
+    await client.post(
+        "/transactions",
+        json=_txn(account_id, amount="25.00", category_id=categories["Groceries"]["id"], date="2026-08-31"),
+    )
+    await client.post(
+        "/transactions",
+        json=_txn(account_id, amount="100.00", category_id=categories["Groceries"]["id"], date="2026-07-31"),
+    )
+    await client.post(
+        "/transactions",
+        json=_txn(account_id, amount="200.00", category_id=categories["Groceries"]["id"], date="2026-09-01"),
+    )
+
+    response = await client.put(
+        "/dashboard/widgets?year=2026&month=8",
+        json=_dashboard_config(_value_widget(metric=metric)),
+    )
+
+    assert response.status_code == 200
+    data = response.json()["widgets"][0]["data"]
+    assert data["kind"] == "scalar"
+    assert money(data["value"]) == expected
+    assert data["points"] == []
+
+
+@pytest.mark.parametrize("metric", ["sum", "count"])
+async def test_value_widget_empty_month_returns_zero(client: AsyncClient, metric):
+    response = await client.put(
+        "/dashboard/widgets?year=2026&month=8",
+        json=_dashboard_config(_value_widget(metric=metric)),
+    )
+
+    assert response.status_code == 200
+    data = response.json()["widgets"][0]["data"]
+    assert data["kind"] == "scalar"
+    assert money(data["value"]) == Decimal("0")
+    assert data["points"] == []
+
+
+async def test_value_percent_zero_denominator_returns_zero_and_net_is_validated(client: AsyncClient, account_id):
+    percent = _value_widget(
+        metric="percent",
+        transaction_type=None,
+        percent_mode="net",
+        percent_metric="sum",
+        denominator_metric="sum",
+        denominator_transaction_type="income",
+    )
+    response = await client.put(
+        "/dashboard/widgets?year=2026&month=8",
+        json=_dashboard_config(percent),
+    )
+    assert response.status_code == 200
+    assert response.json()["widgets"][0]["data"] == {"kind": "scalar", "points": [], "value": "0"}
+
+    mismatch = _value_widget(
+        metric="percent",
+        transaction_type=None,
+        percent_mode="filtered",
+        percent_metric="sum",
+        denominator_metric="count",
+        denominator_transaction_type="income",
+    )
+    rejected = await client.put(
+        "/dashboard/widgets?year=2026&month=8",
+        json=_dashboard_config(mismatch),
+    )
+    assert rejected.status_code == 422
+
+    invalid_line = _value_widget()
+    invalid_line["visualization"] = {"type": "line", "options": {}}
+    line_response = await client.put(
+        "/dashboard/widgets?year=2026&month=8",
+        json=_dashboard_config(invalid_line),
+    )
+    assert line_response.status_code == 400
+
+
+async def test_value_sum_net_returns_income_minus_expenses_for_month_and_account(
+    client: AsyncClient, account_id, categories,
+):
+    other = (await client.post("/accounts", json={"name": "Other", "type": "checking"})).json()["id"]
+    await client.post(
+        "/transactions",
+        json=_txn(account_id, amount="120.00", category_id=categories["Salary"]["id"], date="2026-08-05", type="income"),
+    )
+    await client.post(
+        "/transactions",
+        json=_txn(account_id, amount="45.00", category_id=categories["Groceries"]["id"], date="2026-08-06"),
+    )
+    await client.post(
+        "/transactions",
+        json=_txn(account_id, amount="8.00", category_id=None, date="2026-08-07", type="transfer", transfer_account_id=other),
+    )
+
+    response = await client.put(
+        "/dashboard/widgets?year=2026&month=8",
+        json=_dashboard_config(_value_widget(
+            metric="sum",
+            transaction_type=None,
+            account_id=account_id,
+            value_sum_mode="net",
+        )),
+    )
+
+    assert response.status_code == 200
+    data = response.json()["widgets"][0]["data"]
+    assert data["kind"] == "scalar"
+    assert money(data["value"]) == Decimal("75")
+    assert data["points"] == []
+
+
+async def test_value_sum_net_allows_empty_month_and_returns_zero(client: AsyncClient):
+    response = await client.put(
+        "/dashboard/widgets?year=2026&month=8",
+        json=_dashboard_config(_value_widget(
+            metric="sum",
+            transaction_type=None,
+            value_sum_mode="net",
+        )),
+    )
+
+    assert response.status_code == 200
+    data = response.json()["widgets"][0]["data"]
+    assert data["kind"] == "scalar"
+    assert money(data["value"]) == Decimal("0")
 
 
 async def test_widget_endpoint_rejects_duplicate_ids(client: AsyncClient):
